@@ -40,11 +40,12 @@ jobs:
 
       - name: Prepare site files
         run: |
-          mkdir -p _site/assets _site/models _site/node_modules/vosk-browser/dist
+          mkdir -p _site/assets _site/models
           cp index.html _site/index.html
           cp -R assets/. _site/assets/
           cp models/vosk-model-small-en-us-0.15.tar.gz _site/models/
-          cp node_modules/vosk-browser/dist/vosk.js _site/node_modules/vosk-browser/dist/
+          cp node_modules/vosk-browser/dist/vosk.js _site/assets/vosk.js
+          sed -i 's#node_modules/vosk-browser/dist/vosk.js#assets/vosk.js#' _site/index.html
           touch _site/.nojekyll
 
       - name: Upload Pages artifact
