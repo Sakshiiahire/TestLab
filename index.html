@@ -1785,7 +1785,10 @@
 						return;
 					}
 					voiceStatus.textContent = 'Loading offline speech model...';
-					if (!voiceModel) voiceModel = await window.Vosk.createModel('./models/vosk-model-small-en-us-0.15.tar.gz');
+					if (!voiceModel) {
+						const modelUrl = new URL('./models/vosk-model-small-en-us-0.15.tar.gz', document.baseURI).href;
+						voiceModel = await window.Vosk.createModel(modelUrl);
+					}
 					if (!voiceNavigationEnabled) {
 						releaseVoiceResources();
 						return;
