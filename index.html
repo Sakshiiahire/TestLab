@@ -751,6 +751,8 @@
 		nav .feedback-trigger:hover { color: #fff; }
 		nav .feedback-trigger:hover::after, nav .feedback-trigger:focus-visible::after { width: 100%; }
 		nav .feedback-trigger:focus-visible { outline: 2px solid #fff; outline-offset: 5px; }
+		nav .voice-status { max-width: 150px; overflow: hidden; color: inherit; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+		nav .voice-status:empty { display: none; }
 		.feedback-modal { width: min(580px, 100%); border-top: 4px solid #e42147; }
 		.feedback-modal { max-height: min(88vh, 760px); overflow-y: auto; }
 		.feedback-modal h3 { margin-bottom: 5px; }
@@ -1177,6 +1179,8 @@
 				<a href="#coes">COEs</a>
 				<a href="#innovation">Innovation</a>
 				<a href="#contacts">Contacts</a>
+				<button class="feedback-trigger" id="voiceNavigateBtn" type="button" aria-label="Start voice navigation" aria-pressed="false" title="Start voice navigation">Voice</button>
+				<span class="voice-status" id="voiceStatus" role="status" aria-live="polite"></span>
 				<button class="feedback-trigger" id="feedbackTrigger" type="button" aria-haspopup="dialog" aria-controls="feedbackModal">Feedback</button>
 			</nav>
 		</header>
@@ -1406,6 +1410,7 @@
 		<footer>Portal mockup | Content owner: QE CoE | Review cycle: monthly</footer>
 	</main>
 
+		<script src="node_modules/vosk-browser/dist/vosk.js"></script>
 	<script>
 		const cards = [...document.querySelectorAll('.demo-card')];
 		const filters = [...document.querySelectorAll('.filter')];
@@ -1428,6 +1433,9 @@
 		const MICROSOFT_FORM_URL = 'https://forms.cloud.microsoft/Pages/ResponsePage.aspx?id=Wq6idgCfa0-V7V0z13xNYUUYxSCfAuBJkp-5zKhhyTNURFVJQlFVSU1QNDFVMkFZV0JGWFo4VTFONS4u';
 		const FLOW_WEBHOOK_URL = ''; // Paste your Power Automate HTTP trigger URL here.
 		const EMAIL_RECIPIENT = 'sakshi.haridas-ahire@capgemini.com';
+		const ALEXA_COMMANDS_URL = ''; // Set this to the deployed AWS SAM CommandsUrl output.
+		const voiceNavigateBtn = document.querySelector('#voiceNavigateBtn');
+		const voiceStatus = document.querySelector('#voiceStatus');
 		let activeFilter = 'all';
 		const innovationToggle = document.querySelector('#innovationToggle');
 		innovationToggle.addEventListener('click', () => {
@@ -1638,6 +1646,324 @@
 			bookSessionForm.reset();
 			closeBookSessionModal();
 		});
+
+		const voiceDestinations = [
+			{ target: 'top', label: 'Home', aliases: ['home', 'top', 'start'] },
+			{ target: 'knowledge', label: 'KnowNow', aliases: ['knownow', 'know now', 'knowledge'] },
+			{ target: 'qe-assets', label: 'Assets', aliases: ['quality engineering assets', 'qe assets', 'assets'] },
+			{ target: 'demos', label: 'Demos', aliases: ['demos', 'demo'] },
+			{ target: 'coes', label: 'COEs', aliases: ['centers of excellence', 'center of excellence', 'coes', 'coe'] },
+			{ target: 'innovation', label: 'Innovation', aliases: ['innovation'] },
+			{ target: 'contacts', label: 'Contacts', aliases: ['contacts', 'contact'] }
+		];
+		const voiceCommandGrammar = [
+			'home', 'top', 'start', 'open home', 'go to home',
+			'knownow', 'know now', 'knowledge', 'open know now', 'go to know now',
+			'assets', 'open assets', 'go to assets', 'quality engineering assets', 'open quality engineering assets',
+			'demos', 'demo', 'solution demos', 'open demos', 'go to demos', 'open solution demos', 'go to solution demos',
+			'coes', 'coe', 'centers of excellence', 'center of excellence', 'open coe', 'go to coe',
+			'innovation', 'open innovation', 'go to innovation',
+			'contacts', 'contact', 'open contacts', 'go to contacts'
+		];
+		cards.forEach((card) => {
+			const title = normalizeVoiceText(card.querySelector('h3')?.textContent || '');
+			if (!title) return;
+			voiceCommandGrammar.push(title, `open ${title}`, `go to ${title}`, `show ${title}`, `open ${title} demos`);
+			if (title === 'data generation db') {
+				voiceCommandGrammar.push('data generation database', 'open data generation database demos', 'go to data generation database');
+			}
+		});
+		function normalizeVoiceText(text) {
+			return text.toLowerCase()
+				.replace(/[^a-z0-9 ]/g, ' ')
+				.replace(/\bdatabase\b/g, 'db')
+				.replace(/\bd\s+b\b/g, 'db')
+				.replace(/\bcontacts?\b/g, 'contact')
+				.replace(/\bcenters? of excellence\b/g, 'coe')
+				.replace(/\bco\s+es\b/g, 'coe')
+				.replace(/\s+/g, ' ')
+				.trim();
+		}
+		let activeRecognition = null;
+		let voiceNavigationEnabled = false;
+		let voiceModel = null;
+		let voiceRecognizer = null;
+		let voiceMediaStream = null;
+		let voiceAudioContext = null;
+		let voiceProcessor = null;
+		let voiceStartPromise = null;
+		let voiceGreetingFinished = false;
+		let voiceRecognitionReady = false;
+		let voiceTranscriptBuffer = '';
+		let lastVoiceTranscriptAt = 0;
+
+		function setVoiceButtonState(isListening) {
+			voiceNavigateBtn.textContent = isListening ? 'Stop voice' : 'Voice';
+			voiceNavigateBtn.setAttribute('aria-label', isListening ? 'Stop voice navigation' : 'Start voice navigation');
+			voiceNavigateBtn.setAttribute('aria-pressed', String(isListening));
+			voiceNavigateBtn.title = isListening ? 'Click to stop voice navigation' : 'Start voice navigation';
+		}
+
+		voiceNavigateBtn.addEventListener('click', () => {
+			if (voiceNavigationEnabled) {
+				voiceNavigationEnabled = false;
+				voiceGreetingFinished = false;
+				voiceRecognitionReady = false;
+				voiceTranscriptBuffer = '';
+				lastVoiceTranscriptAt = 0;
+				setVoiceButtonState(false);
+				voiceStatus.textContent = 'Voice navigation stopped.';
+				if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+				releaseVoiceResources();
+				return;
+			}
+
+			voiceNavigationEnabled = true;
+			voiceGreetingFinished = false;
+			voiceRecognitionReady = false;
+			setVoiceButtonState(true);
+			voiceStatus.textContent = 'Greeting...';
+			const greetingPromise = speakVoiceGreeting();
+			greetingPromise.then(() => {
+				if (!voiceNavigationEnabled) return;
+				voiceGreetingFinished = true;
+				updateVoiceReadyStatus();
+			});
+			if (window.location.protocol === 'file:' || !window.Vosk) {
+				greetingPromise.then(() => {
+					if (!voiceNavigationEnabled) return;
+					voiceNavigationEnabled = false;
+					voiceGreetingFinished = false;
+					setVoiceButtonState(false);
+					voiceStatus.textContent = window.location.protocol === 'file:'
+						? 'For voice commands, start the site with npm start and open http://127.0.0.1:4173.'
+						: 'Offline speech engine did not load. Run npm install, then start the site with npm start.';
+				});
+				return;
+			}
+			voiceStatus.textContent = 'Greeting... Loading offline voice recognition.';
+			startVoiceRecognition();
+		});
+
+		function speakVoiceGreeting() {
+			if (!('speechSynthesis' in window) || !('SpeechSynthesisUtterance' in window)) {
+				voiceStatus.textContent = 'Speech greeting is unavailable. Starting voice navigation...';
+				return Promise.resolve();
+			}
+
+			const hour = new Date().getHours();
+			const timeGreeting = hour >= 5 && hour < 12
+				? 'Good morning.'
+				: hour >= 12 && hour < 17
+					? 'Good afternoon.'
+					: 'Good evening.';
+			const utterance = new SpeechSynthesisUtterance(`${timeGreeting} How can I help you?`);
+			utterance.lang = 'en-US';
+
+			return new Promise((resolve) => {
+				utterance.onend = resolve;
+				utterance.onerror = (event) => {
+					if (event.error !== 'canceled' && event.error !== 'interrupted') {
+						console.error('Could not speak the voice greeting.', event.error);
+					}
+					resolve();
+				};
+				window.speechSynthesis.speak(utterance);
+			});
+		}
+
+		async function startVoiceRecognition() {
+			if (voiceStartPromise) return voiceStartPromise;
+			voiceStartPromise = (async () => {
+				try {
+					voiceMediaStream = await navigator.mediaDevices.getUserMedia({
+						video: false,
+						audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 }
+					});
+					if (!voiceNavigationEnabled) {
+						releaseVoiceResources();
+						return;
+					}
+					voiceStatus.textContent = 'Loading offline speech model...';
+					if (!voiceModel) voiceModel = await window.Vosk.createModel('./models/vosk-model-small-en-us-0.15.tar.gz');
+					if (!voiceNavigationEnabled) {
+						releaseVoiceResources();
+						return;
+					}
+					voiceRecognizer = new voiceModel.KaldiRecognizer(16000, JSON.stringify(voiceCommandGrammar));
+					voiceRecognizer.on('partialresult', (message) => {
+						const partial = message.result.partial.trim();
+						if (!partial) return;
+						voiceStatus.textContent = `Hearing: ${partial}`;
+					});
+					voiceRecognizer.on('result', (message) => {
+						const spokenText = message.result.text.trim();
+						if (!spokenText) {
+							voiceStatus.textContent = 'Listening offline. Say a section or demo name.';
+							return;
+						}
+
+						const now = Date.now();
+						if (now - lastVoiceTranscriptAt > 4000) voiceTranscriptBuffer = '';
+						lastVoiceTranscriptAt = now;
+						const previousTranscript = normalizeVoiceText(voiceTranscriptBuffer);
+						const nextTranscript = normalizeVoiceText(spokenText);
+						if (nextTranscript.includes(previousTranscript)) {
+							voiceTranscriptBuffer = spokenText;
+						} else if (!previousTranscript.includes(nextTranscript)) {
+							voiceTranscriptBuffer = `${voiceTranscriptBuffer} ${spokenText}`.trim();
+						}
+						if (isIncompleteVoiceCommand(voiceTranscriptBuffer)) {
+							voiceStatus.textContent = `Heard: ${voiceTranscriptBuffer}. Say the section name.`;
+							return;
+						}
+						handleVoiceTranscript(voiceTranscriptBuffer);
+						voiceTranscriptBuffer = '';
+					});
+					voiceRecognizer.on('error', (message) => {
+						console.error('Offline speech recognizer reported an error.', message.error);
+						voiceStatus.textContent = `Speech recognition error: ${message.error}`;
+						voiceStatus.title = message.error;
+					});
+					voiceAudioContext = new AudioContext({ sampleRate: 16000 });
+					await voiceAudioContext.resume();
+					if (voiceAudioContext.state !== 'running') {
+						throw new Error('The browser audio context did not start. Check microphone and sound permissions.');
+					}
+					voiceProcessor = voiceAudioContext.createScriptProcessor(4096, 1, 1);
+					voiceProcessor.onaudioprocess = (event) => {
+						if (voiceNavigationEnabled && voiceGreetingFinished && voiceRecognizer) {
+							try {
+								voiceRecognizer.acceptWaveform(event.inputBuffer);
+							} catch (error) {
+								console.error('Offline speech processing failed.', error);
+							}
+						}
+						for (let channel = 0; channel < event.outputBuffer.numberOfChannels; channel += 1) {
+							event.outputBuffer.getChannelData(channel).fill(0);
+						}
+					};
+					const source = voiceAudioContext.createMediaStreamSource(voiceMediaStream);
+					source.connect(voiceProcessor);
+					voiceProcessor.connect(voiceAudioContext.destination);
+					if (!voiceNavigationEnabled) {
+						releaseVoiceResources();
+						return;
+					}
+					voiceRecognitionReady = true;
+					updateVoiceReadyStatus();
+				} catch (error) {
+					console.error('Could not start offline voice navigation.', error);
+					voiceNavigationEnabled = false;
+					voiceGreetingFinished = false;
+					voiceRecognitionReady = false;
+					setVoiceButtonState(false);
+					voiceStatus.textContent = `Offline voice failed: ${error.message}`;
+					voiceStatus.title = error.message;
+					releaseVoiceResources();
+				} finally {
+					voiceStartPromise = null;
+				}
+			})();
+			return voiceStartPromise;
+		}
+
+		function updateVoiceReadyStatus() {
+			if (!voiceNavigationEnabled) return;
+			if (voiceGreetingFinished && voiceRecognitionReady) {
+				voiceStatus.textContent = 'Listening offline. Say a section or demo name.';
+			} else if (voiceGreetingFinished) {
+				voiceStatus.textContent = 'Greeting complete. Loading offline voice recognition...';
+			} else if (voiceRecognitionReady) {
+				voiceStatus.textContent = 'Voice recognition ready. Finishing greeting...';
+			}
+		}
+
+		function releaseVoiceResources() {
+			voiceTranscriptBuffer = '';
+			lastVoiceTranscriptAt = 0;
+			voiceRecognitionReady = false;
+			if (voiceProcessor) {
+				voiceProcessor.onaudioprocess = null;
+				voiceProcessor.disconnect();
+				voiceProcessor = null;
+			}
+			voiceMediaStream?.getTracks().forEach((track) => track.stop());
+			voiceMediaStream = null;
+			voiceRecognizer?.remove();
+			voiceRecognizer = null;
+			if (voiceAudioContext && voiceAudioContext.state !== 'closed') {
+				void voiceAudioContext.close().catch((error) => console.error('Could not close the audio context.', error));
+			}
+			voiceAudioContext = null;
+		}
+
+		function handleVoiceTranscript(spokenText) {
+			const transcript = normalizeVoiceText(spokenText);
+			const matchingDemoCard = cards.find((card) => {
+				const title = normalizeVoiceText(card.querySelector('h3')?.textContent || '');
+				const keywords = title.split(' ').filter((word) => word.length > 2);
+				const matchedKeywords = keywords.filter((word) => transcript.includes(word)).length;
+				return title && (transcript.includes(title) ||
+					(keywords.length > 0 && matchedKeywords >= Math.min(2, keywords.length)));
+			});
+			if (matchingDemoCard) {
+				activeFilter = 'all';
+				filters.forEach((filter) => filter.classList.toggle('active', filter.dataset.filter === activeFilter));
+				search.value = '';
+				updateDemos();
+				const demoDetails = matchingDemoCard.querySelector('.demo-links');
+				if (demoDetails) demoDetails.open = true;
+				const title = matchingDemoCard.querySelector('h3').textContent.trim();
+				voiceStatus.textContent = `Opening ${title} demos.`;
+				voiceStatus.title = `Heard: ${spokenText}`;
+				matchingDemoCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+				return;
+			}
+			const destination = findVoiceDestination(transcript);
+			if (!destination) {
+				voiceStatus.textContent = `Didn't understand "${spokenText}". Try home, assets, demos, COEs, innovation, or contacts.`;
+				voiceStatus.title = voiceStatus.textContent;
+				return;
+			}
+			voiceStatus.textContent = `Opening ${destination.label}.`;
+			voiceStatus.title = `Heard: ${spokenText}`;
+			document.getElementById(destination.target)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+		}
+
+		function findVoiceDestination(spokenText) {
+			const transcript = ` ${normalizeVoiceText(spokenText)} `;
+			return voiceDestinations.find(({ aliases }) =>
+				aliases.some((alias) => transcript.includes(` ${normalizeVoiceText(alias)} `))
+			);
+		}
+
+		function isIncompleteVoiceCommand(spokenText) {
+			const transcript = normalizeVoiceText(spokenText);
+			return /^(please )?(go|open|show|navigate|take)( to)?( me)?( the)?$/.test(transcript);
+		}
+
+		if (ALEXA_COMMANDS_URL) {
+			const alexaSections = new Set(['top', 'knowledge', 'qe-assets', 'demos', 'coes', 'innovation', 'contacts']);
+			let lastAlexaCommandAt = Date.now();
+
+			async function pollAlexaCommands() {
+				const url = new URL(ALEXA_COMMANDS_URL);
+				url.searchParams.set('since', String(lastAlexaCommandAt));
+				try {
+					const response = await fetch(url, { cache: 'no-store' });
+					if (!response.ok) throw new Error(`Alexa bridge returned ${response.status}`);
+					const { command } = await response.json();
+					if (!command || !alexaSections.has(command.target)) return;
+					lastAlexaCommandAt = command.createdAt;
+					document.getElementById(command.target)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+				} catch (error) {
+					console.error('Could not check for Alexa navigation commands.', error);
+				}
+			}
+
+			window.setInterval(pollAlexaCommands, 2000);
+		}
 	</script>
 </body>
 </html>

@@ -1,0 +1,14 @@
+{
+  "name": "qe-portal-local-voice",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "start": "http-server . -a 127.0.0.1 -p 4173 -c-1"
+  },
+  "dependencies": {
+    "vosk-browser": "0.0.8"
+  },
+  "devDependencies": {
+    "http-server": "14.1.1"
+  }
+}
